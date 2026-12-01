@@ -1,0 +1,5 @@
+#!/bin/sh
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+PY="$ROOT/.venv/bin/python3"
+[ -x "$PY" ] || PY="python3"
+exec env PYTHONPATH="$ROOT/src" "$PY" -m xstream_util "$@"

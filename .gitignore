@@ -1,0 +1,8 @@
+config.toml
+.cache/
+downloads/*
+!downloads/.gitkeep
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/

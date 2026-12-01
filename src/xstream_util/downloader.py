@@ -1,0 +1,411 @@
+"""Zero-dependency HTTP file downloader with Range resume and async background worker."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .provider import NotFoundError, ProviderError
+
+CHUNK_SIZE = 64 * 1024
+PROGRESS_FLUSH_INTERVAL = 0.25
+DEFAULT_USER_AGENT = "xstream-util/0.1.0"
+_SLUG_FILENAME_RE = re.compile(r"^[a-z0-9][a-z0-9_]*(?:\.[a-z0-9]+)?$")
+TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+
+@dataclass(frozen=True)
+class DownloadResult:
+    """Summary of a completed or resumed file download."""
+
+    url: str
+    path: str
+    bytes_written: int
+    resumed_from: int
+    total_size: int
+    resumed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def default_filename_from_url(url: str) -> str:
+    """Derive a safe fallback filename from a stream URL."""
+    parsed = urllib.parse.urlparse(url)
+    name = Path(parsed.path).name
+    return name or "download.bin"
+
+
+def resolve_download_path(
+    downloads_dir: str | Path,
+    relative_path: str | Path | None,
+    fallback_url: str | None = None,
+) -> Path:
+    """Resolve a flat slug filename strictly inside downloads_dir (no subpaths)."""
+    root = Path(downloads_dir).resolve()
+    if relative_path is None or str(relative_path).strip() == "":
+        if not fallback_url:
+            raise ValueError("An output slug or source URL is required")
+        name = default_filename_from_url(fallback_url).lower()
+    else:
+        name = str(relative_path).strip()
+
+    if "/" in name or "\\" in name or Path(name).is_absolute():
+        raise ValueError(
+            f"Download output must be a slug filename with no subpaths: {name!r}"
+        )
+    if not _SLUG_FILENAME_RE.match(name):
+        raise ValueError(
+            f"Download output must be a lowercase slug (e.g. 'the_expanse_s01e01' or 'the_expanse_s01e01.mp4'): {name!r}"
+        )
+    if "." not in name and fallback_url:
+        url_ext = Path(urllib.parse.urlparse(fallback_url).path).suffix.lower()
+        if url_ext and re.match(r"^\.[a-z0-9]+$", url_ext):
+            name = f"{name}{url_ext}"
+
+    target = (root / name).resolve()
+    if target.parent != root:
+        raise ValueError(
+            f"Download output path escapes downloads_dir ({downloads_dir}): {name!r}"
+        )
+    return target
+
+
+def download_file(
+    url: str,
+    dest_path: Path,
+    user_agent: str | None = None,
+    timeout: int = 30,
+    on_progress: Callable[[int, int, int | None, bool], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> DownloadResult:
+    """Download url to dest_path, resuming with HTTP Range if dest_path exists."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    existing_size = dest_path.stat().st_size if dest_path.is_file() else 0
+
+    headers: dict[str, str] = {
+        "User-Agent": user_agent or DEFAULT_USER_AGENT,
+    }
+    if existing_size > 0:
+        headers["Range"] = f"bytes={existing_size}-"
+
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status = getattr(response, "status", 200)
+            if existing_size > 0 and status == 206:
+                mode = "ab"
+                resumed = True
+                resumed_from = existing_size
+            else:
+                mode = "wb"
+                resumed = False
+                resumed_from = 0
+
+            content_length_raw = response.headers.get("Content-Length")
+            expected_total: int | None = None
+            if content_length_raw and content_length_raw.isdigit():
+                expected_total = resumed_from + int(content_length_raw)
+
+            written = 0
+            last_flush = time.monotonic()
+            with dest_path.open(mode) as fh:
+                while True:
+                    if should_cancel and should_cancel():
+                        raise InterruptedError("Download cancelled")
+                    chunk = response.read(CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    written += len(chunk)
+                    now = time.monotonic()
+                    if on_progress and (now - last_flush) >= PROGRESS_FLUSH_INTERVAL:
+                        on_progress(written, resumed_from, expected_total, resumed)
+                        last_flush = now
+
+        total_size = dest_path.stat().st_size
+        if on_progress:
+            on_progress(written, resumed_from, total_size, resumed)
+        return DownloadResult(
+            url=url,
+            path=str(dest_path),
+            bytes_written=written,
+            resumed_from=resumed_from,
+            total_size=total_size,
+            resumed=resumed,
+        )
+    except urllib.error.HTTPError as exc:
+        if exc.code == 416 and existing_size > 0:
+            if on_progress:
+                on_progress(0, existing_size, existing_size, True)
+            return DownloadResult(
+                url=url,
+                path=str(dest_path),
+                bytes_written=0,
+                resumed_from=existing_size,
+                total_size=existing_size,
+                resumed=True,
+            )
+        raise ProviderError(f"Download failed (HTTP {exc.code}): {exc.reason}") from exc
+    except urllib.error.URLError as exc:
+        raise ProviderError(f"Download connection error: {exc.reason}") from exc
+
+
+def _write_job(job_file: Path, data: dict[str, Any]) -> None:
+    job_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = job_file.with_suffix(".json.tmp")
+    tmp_file.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp_file.replace(job_file)
+
+
+def _read_job(job_file: Path) -> dict[str, Any]:
+    return json.loads(job_file.read_text(encoding="utf-8"))
+
+
+def _is_pid_alive(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def start_async_download(
+    state_dir: Path,
+    url: str,
+    dest_path: Path,
+    user_agent: str | None = None,
+    timeout: int = 30,
+) -> dict[str, Any]:
+    """Create a download job and launch a detached background worker process."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex[:12]
+    job_file = state_dir / f"{token}.json"
+    existing_size = dest_path.stat().st_size if dest_path.is_file() else 0
+
+    job: dict[str, Any] = {
+        "token": token,
+        "url": url,
+        "path": str(dest_path),
+        "slug_filename": dest_path.name,
+        "status": "queued",
+        "bytes_written": 0,
+        "resumed_from": existing_size,
+        "total_size": None,
+        "resumed": existing_size > 0,
+        "user_agent": user_agent,
+        "timeout": timeout,
+        "pid": None,
+        "created_at": _utc_now_iso(),
+        "updated_at": _utc_now_iso(),
+        "error": None,
+    }
+    _write_job(job_file, job)
+
+    src_root = str(Path(__file__).resolve().parents[1])
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    if src_root not in existing_pp.split(os.pathsep):
+        env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "xstream_util.downloader", "--worker", str(job_file)],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    job["pid"] = proc.pid
+    job["updated_at"] = _utc_now_iso()
+    _write_job(job_file, job)
+    return job
+
+
+def list_download_jobs(state_dir: Path) -> list[dict[str, Any]]:
+    """Return all recorded download jobs, refreshing stale worker statuses."""
+    if not state_dir.is_dir():
+        return []
+    jobs: list[dict[str, Any]] = []
+    for job_file in sorted(state_dir.glob("*.json")):
+        try:
+            job = _read_job(job_file)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if job.get("status") in ("queued", "downloading") and not _is_pid_alive(job.get("pid")):
+            # Re-read once in case worker just finished and wrote terminal status
+            try:
+                job = _read_job(job_file)
+            except (OSError, json.JSONDecodeError):
+                continue
+            if job.get("status") in ("queued", "downloading") and not _is_pid_alive(job.get("pid")):
+                job["status"] = "failed"
+                job["error"] = job.get("error") or "Worker process exited unexpectedly"
+                job["updated_at"] = _utc_now_iso()
+                _write_job(job_file, job)
+        jobs.append(job)
+    return jobs
+
+
+def get_download_job(state_dir: Path, token: str) -> dict[str, Any]:
+    """Return a single download job by token."""
+    job_file = state_dir / f"{token}.json"
+    if not job_file.is_file():
+        raise NotFoundError(f"Download token not found: {token!r}")
+    for job in list_download_jobs(state_dir):
+        if job.get("token") == token:
+            return job
+    raise NotFoundError(f"Download token not found: {token!r}")
+
+
+def cancel_download_job(state_dir: Path, token: str) -> dict[str, Any]:
+    """Cancel an active download job by token and terminate its worker."""
+    job_file = state_dir / f"{token}.json"
+    if not job_file.is_file():
+        raise NotFoundError(f"Download token not found: {token!r}")
+    job = _read_job(job_file)
+    if job.get("status") in TERMINAL_STATUSES:
+        return job
+
+    pid = job.get("pid")
+    job["status"] = "cancelled"
+    job["updated_at"] = _utc_now_iso()
+    _write_job(job_file, job)
+
+    if _is_pid_alive(pid):
+        try:
+            os.kill(int(pid), signal.SIGTERM)
+        except OSError:
+            pass
+    return job
+
+
+def _run_worker(job_file: Path) -> int:
+    job = _read_job(job_file)
+    cancelled_flag = False
+
+    def _handle_sigterm(_signum: int, _frame: Any) -> None:
+        nonlocal cancelled_flag
+        cancelled_flag = True
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    if job.get("status") == "cancelled":
+        return 0
+
+    def _should_cancel() -> bool:
+        if cancelled_flag:
+            return True
+        try:
+            latest = _read_job(job_file)
+            return latest.get("status") == "cancelled"
+        except (OSError, json.JSONDecodeError):
+            return False
+
+    # Enforce one active download at a time via a lockfile in state_dir.
+    lock_file = job_file.parent / ".download.lock"
+    lock_fd = lock_file.open("a+", encoding="utf-8")
+    try:
+        while True:
+            if _should_cancel():
+                job["status"] = "cancelled"
+                job["updated_at"] = _utc_now_iso()
+                _write_job(job_file, job)
+                return 0
+            try:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(0.05)
+
+        if _should_cancel():
+            job["status"] = "cancelled"
+            job["updated_at"] = _utc_now_iso()
+            _write_job(job_file, job)
+            return 0
+
+        job["status"] = "downloading"
+        job["pid"] = os.getpid()
+        job["updated_at"] = _utc_now_iso()
+        _write_job(job_file, job)
+
+        def _on_progress(
+            written: int,
+            resumed_from: int,
+            expected_total: int | None,
+            resumed: bool,
+        ) -> None:
+            job["bytes_written"] = written
+            job["resumed_from"] = resumed_from
+            job["total_size"] = expected_total
+            job["resumed"] = resumed
+            job["updated_at"] = _utc_now_iso()
+            _write_job(job_file, job)
+
+        try:
+            result = download_file(
+                url=job["url"],
+                dest_path=Path(job["path"]),
+                user_agent=job.get("user_agent"),
+                timeout=int(job.get("timeout") or 30),
+                on_progress=_on_progress,
+                should_cancel=_should_cancel,
+            )
+            job["status"] = "completed"
+            job["bytes_written"] = result.bytes_written
+            job["resumed_from"] = result.resumed_from
+            job["total_size"] = result.total_size
+            job["resumed"] = result.resumed
+            job["updated_at"] = _utc_now_iso()
+            _write_job(job_file, job)
+            return 0
+        except InterruptedError:
+            job["status"] = "cancelled"
+            job["updated_at"] = _utc_now_iso()
+            _write_job(job_file, job)
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            job["status"] = "failed"
+            job["error"] = str(exc)
+            job["updated_at"] = _utc_now_iso()
+            _write_job(job_file, job)
+            return 1
+    finally:
+        try:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_fd.close()
+
+
+def _main() -> int:
+    parser = argparse.ArgumentParser(description="xstream-util background download worker")
+    parser.add_argument("--worker", required=True, help="Path to download job JSON file")
+    args = parser.parse_args()
+    return _run_worker(Path(args.worker))
+
+
+if __name__ == "__main__":
+    sys.exit(_main())

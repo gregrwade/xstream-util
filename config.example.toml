@@ -1,0 +1,79 @@
+# xstream-util configuration
+# Precedence: CLI flags > Environment variables > config.toml
+
+# Default IPTV service profile from [profiles.*] below (override with --profile or XTREAM_PROFILE)
+default_profile = "YOUR_IPTV_PROVIDER_NAME"
+
+# Stream provider backend: "auto" (cache + network fallback), "cache" (offline), or "xtream" (network only)
+default_provider = "auto"
+
+# HTTP request timeout in seconds (override with --timeout or XTREAM_TIMEOUT)
+timeout = 30
+
+# Maximum cache age in seconds before "auto" refreshes from the server (3600 = 1 hour)
+max_age = 3600
+
+# Root directory / volume mount for downloaded media (override with --downloads-dir or XTREAM_DOWNLOADS_DIR)
+downloads_dir = "./downloads"
+
+# Language prefixes/tags to hide from category and show listings (override with --skip-languages or --all-languages)
+skip_languages = [
+  "FR",
+  "ES",
+  "DE",
+  "IT",
+  "PT",
+  "BR",
+  "LA",
+  "LAT",
+  "AR",
+  "RU",
+  "TR",
+  "NL",
+  "PL",
+  "SV",
+  "NO",
+  "DA",
+  "FI",
+  "EL",
+  "GR",
+  "HE",
+  "HI",
+  "IN",
+  "PK",
+  "JP",
+  "JA",
+  "KO",
+  "KR",
+  "ZH",
+  "CN",
+  "TW",
+  "TH",
+  "VI",
+  "ID",
+  "RO",
+  "HU",
+  "CS",
+  "CZ",
+  "SK",
+  "BG",
+  "HR",
+  "SR",
+  "UA",
+  "FA",
+  "IR",
+  "AL",
+  "SQ",
+  "MK",
+  "KU",
+  "EX-YU",
+  "EXYU",
+  "YUG",
+]
+
+# Named IPTV service accounts (cached separately under .cache/<profile>/)
+[profiles.YOUR_IPTV_PROVIDER_NAME]
+url = "http://blah.blah.com"
+username = "aaaaa"
+password = "bbbbb"
+# user_agent = "VLC/3.0.18"  # Optional custom HTTP User-Agent
