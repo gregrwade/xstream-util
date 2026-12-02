@@ -16,7 +16,12 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from xstream_util.cli import main  # noqa: E402
-from xstream_util.downloader import download_file, resolve_download_path  # noqa: E402
+from xstream_util.downloader import (  # noqa: E402
+    download_file,
+    format_bytes,
+    format_speed,
+    resolve_download_path,
+)
 from xstream_util.link_registry import (  # noqa: E402
     DEFAULT_LINK_TTL_SECONDS,
     register_authorized_links,
@@ -184,7 +189,11 @@ class TestDownloader(unittest.TestCase):
                     time.sleep(0.05)
 
                 self.assertEqual(final_job["status"], "completed")
+                self.assertGreater(final_job["speed_bps"], 0)
                 self.assertEqual((dl_dir / "the_expanse_s01e01.mp4").read_bytes(), RangeMockHandler.payload)
+                log_text = (cache_dir / "downloads" / "downloads.log").read_text(encoding="utf-8")
+                self.assertIn("Download started:", log_text)
+                self.assertIn("Download finished:", log_text)
 
                 # 3. Start slow download by token and cancel by job token
                 slow_out = io.StringIO()
@@ -272,6 +281,13 @@ class TestDownloader(unittest.TestCase):
             reg_path.write_text(json.dumps(data), encoding="utf-8")
             with self.assertRaises(ValueError):
                 resolve_authorized_link(reg_path, tok, ttl_seconds=DEFAULT_LINK_TTL_SECONDS)
+
+    def test_format_bytes_and_speed(self) -> None:
+        self.assertEqual(format_bytes(512), "512 B")
+        self.assertEqual(format_bytes(1536), "1.5 KB")
+        self.assertEqual(format_bytes(2 * 1024 * 1024), "2.0 MB")
+        self.assertEqual(format_speed(0), "0 B/s")
+        self.assertEqual(format_speed(1536), "1.5 KB/s")
 
 
 if __name__ == "__main__":

@@ -140,6 +140,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="urls",
         help="Output format: 'urls' for link list, 'script' for wget download script (default: urls)",
     )
+    links_parser.add_argument(
+        "--limit",
+        type=int,
+        default=10,
+        help="Max number of matching shows to fetch links for when --id is omitted (default: 10)",
+    )
 
     cache_parser = subparsers.add_parser(
         "cache",
@@ -263,6 +269,18 @@ def _format_metadata(meta: ShowMetadata, out: TextIO) -> None:
                 f"  S{ep.season_num:02d}E{ep.episode_num:02d} (id:{ep.id}) {ep.title}{ext}",
                 file=out,
             )
+
+
+def _serialize_links(links: list[StreamLink], tokens: list[str]) -> list[dict[str, Any]]:
+    return [
+        {
+            "slug": build_link_slug(lnk),
+            "slug_filename": build_download_filename(lnk),
+            "token": tok,
+            **{k: v for k, v in lnk.to_dict().items() if k != "url"},
+        }
+        for lnk, tok in zip(links, tokens)
+    ]
 
 
 def _format_links(links: list[StreamLink], tokens: list[str], out: TextIO) -> None:
@@ -456,8 +474,9 @@ def main(
                 )
         elif args.command == "links":
             raw_id = _resolve_id_or_stdin(args.id, inp, "item ID") if args.id else None
+            as_script = getattr(args, "format", "urls") == "script"
+
             if not raw_id:
-                # No --id provided: search for matching items to select
                 items = service.list_shows(content_type, search=args.search)
                 if not items:
                     msg = f"No {content_type.value} items found"
@@ -467,53 +486,81 @@ def main(
                 if len(items) == 1:
                     raw_id = items[0].id
                 else:
-                    raise ValueError(
-                        f"Multiple {content_type.value} items found ({len(items)}); "
-                        "specify --id or refine with --search."
+                    if args.limit <= 0:
+                        raise ValueError("--limit must be positive")
+                    if len(items) > args.limit:
+                        print(
+                            f"Warning: limiting results to first {args.limit} of {len(items)} "
+                            f"matching {content_type.value} items (use --search or --limit to adjust).",
+                            file=err,
+                        )
+                        items = items[: args.limit]
+                    service_label = (
+                        service.config.title
+                        or service.config.profile
+                        or service.provider_name
                     )
+                    grouped: list[dict[str, Any]] = []
+                    all_links: list[StreamLink] = []
+                    for item in items:
+                        try:
+                            item_links = service.get_stream_links(
+                                content_type,
+                                item.id,
+                                season=args.season,
+                                episode=args.episode,
+                                ext=args.ext,
+                            )
+                        except ProviderError:
+                            item_links = []
+                        item_tokens = service.authorize_links(item_links)
+                        all_links.extend(item_links)
+                        grouped.append(
+                            {
+                                "service": service_label,
+                                "slug": canonical_slug(item.name),
+                                **item.to_dict(),
+                                "links": _serialize_links(item_links, item_tokens),
+                            }
+                        )
 
-            item_id = raw_id
+                    if args.json:
+                        _print_json(grouped, out)
+                    elif as_script:
+                        out.write(
+                            render_wget_script(all_links, user_agent=service.config.user_agent)
+                        )
+                    else:
+                        category_names = _load_category_names(service, content_type)
+                        print(f"=== Service: {service_label} ===", file=out)
+                        for item, entry in zip(items, grouped):
+                            cat_label = (
+                                f" (cat:{item.category_id} - {category_names[item.category_id]})"
+                                if item.category_id and item.category_id in category_names
+                                else (f" (cat:{item.category_id})" if item.category_id else "")
+                            )
+                            print(f"[{service_label}] {item.id}\t{item.name}{cat_label}", file=out)
+                            for lnk_dict in entry["links"]:
+                                print(
+                                    f"  {lnk_dict['title']}\t{lnk_dict['slug_filename']}\t{lnk_dict['token']}",
+                                    file=out,
+                                )
+                    return 0
+
             links = service.get_stream_links(
                 content_type,
-                item_id,
+                raw_id,
                 season=args.season,
                 episode=args.episode,
                 ext=args.ext,
             )
-            as_script = getattr(args, "format", "urls") == "script"
             tokens = service.authorize_links(links)
-            if not as_script:
-                if args.json:
-                    _print_json(
-                        [
-                            {
-                                "slug": build_link_slug(lnk),
-                                "slug_filename": build_download_filename(lnk),
-                                "token": tok,
-                                **{k: v for k, v in lnk.to_dict().items() if k != "url"},
-                            }
-                            for lnk, tok in zip(links, tokens)
-                        ],
-                        out,
-                    )
-                else:
-                    _format_links(links, tokens, out)
+            if args.json:
+                _print_json(_serialize_links(links, tokens), out)
+            elif as_script:
+                out.write(render_wget_script(links, user_agent=service.config.user_agent))
             else:
-                if args.json:
-                    _print_json(
-                        [
-                            {
-                                "slug": build_link_slug(lnk),
-                                "slug_filename": build_download_filename(lnk),
-                                "token": tok,
-                                **{k: v for k, v in lnk.to_dict().items() if k != "url"},
-                            }
-                            for lnk, tok in zip(links, tokens)
-                        ],
-                        out,
-                    )
-                else:
-                    out.write(render_wget_script(links, user_agent=service.config.user_agent))
+                _format_links(links, tokens, out)
         return 0
     except (ConfigError, ProviderError, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=err)

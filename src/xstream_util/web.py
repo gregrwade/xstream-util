@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
+from .downloader import format_bytes, format_speed
 from .models import ContentType
 from .provider import NotFoundError, ProviderError
 from .service import (
@@ -82,6 +84,7 @@ def create_app(service: XstreamService | None = None) -> Any:
         ) from exc
 
     configure_logging()
+    os.environ.setdefault("XSTREAM_WORKER_STDERR", "1")
     svc = service or XstreamService.from_config()
     app = Flask(__name__)
 
@@ -279,18 +282,39 @@ def create_app(service: XstreamService | None = None) -> Any:
     @app.get("/downloads")
     def downloads_page() -> str:
         jobs = svc.list_downloads()
+        job_rows = []
+        for job in jobs:
+            total = job.get("total_size")
+            done_bytes = int(job.get("resumed_from") or 0) + int(job.get("bytes_written") or 0)
+            if job.get("status") == "completed":
+                pct_str = "100%"
+            elif total and int(total) > 0:
+                pct_str = f"{min(100, int((done_bytes / int(total)) * 100))}%"
+            else:
+                pct_str = "?%"
+            job_rows.append(
+                {
+                    **job,
+                    "written_human": format_bytes(done_bytes),
+                    "total_human": format_bytes(total),
+                    "speed_human": format_speed(job.get("speed_bps")),
+                    "percent_human": pct_str,
+                }
+            )
         body = """
         <h1>Downloads</h1>
         <p class="meta"><a class="btn" href="/downloads">Refresh</a></p>
         <ul class="tree">
-          {% if not jobs %}
+          {% if not job_rows %}
           <li><span class="meta">No downloads yet.</span></li>
           {% endif %}
-          {% for job in jobs %}
+          {% for job in job_rows %}
           <li>
             <span>
               <strong>{{ job.slug_filename }}</strong>
-              <span class="meta">({{ job.status }} &middot; {{ job.bytes_written }}{% if job.total_size %}/{{ job.total_size }}{% endif %} bytes &middot; token: <code>{{ job.token }}</code>)</span>
+              <span class="meta">
+                ({{ job.status }} &middot; {{ job.percent_human }} &middot; {{ job.written_human }}{% if job.total_size %} / {{ job.total_human }}{% endif %} &middot; {{ job.speed_human }} &middot; token: <code>{{ job.token }}</code>)
+              </span>
             </span>
             {% if job.status in ('queued', 'downloading') %}
             <form method="post" action="/downloads/{{ job.token }}/cancel" style="margin:0;">
@@ -307,7 +331,7 @@ def create_app(service: XstreamService | None = None) -> Any:
             provider_name=svc.provider_name,
             breadcrumbs=[("Home", "/"), ("Downloads", None)],
             body_template=body,
-            jobs=jobs,
+            job_rows=job_rows,
         )
 
     @app.post("/downloads/start")

@@ -275,7 +275,7 @@ class TestConfigAndCli(unittest.TestCase):
             stdout.getvalue(),
         )
 
-    def test_links_without_id_fails_on_multiple_matches(self) -> None:
+    def test_links_without_id_returns_grouped_results_for_multiple_matches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base_args = [
                 "--url",
@@ -288,16 +288,44 @@ class TestConfigAndCli(unittest.TestCase):
                 tmp,
             ]
 
-            # 1. Multiple items match (e.g. live streams 101 and 102) -> fails clearly
+            # 1. Multiple items match (e.g. live streams 101 and 102) -> returns each show with its links
             stdout = io.StringIO()
             stderr = io.StringIO()
             code = main(
-                [*base_args, "links", "--type", "live"],
+                [*base_args, "--json", "links", "--type", "live"],
                 stdout=stdout,
                 stderr=stderr,
             )
-            self.assertEqual(code, 1)
-            self.assertIn("Multiple live items found (2)", stderr.getvalue())
+            self.assertEqual(code, 0)
+            grouped = json.loads(stdout.getvalue())
+            self.assertEqual(len(grouped), 2)
+            self.assertEqual(grouped[0]["id"], "101")
+            self.assertEqual(grouped[0]["links"][0]["id"], "101")
+            self.assertEqual(grouped[1]["id"], "102")
+            self.assertEqual(grouped[1]["links"][0]["id"], "102")
+
+            text_out = io.StringIO()
+            code = main(
+                [*base_args, "links", "--type", "live"],
+                stdout=text_out,
+                stderr=stderr,
+            )
+            self.assertEqual(code, 0)
+            self.assertIn("=== Service:", text_out.getvalue())
+            self.assertIn("Local News HD", text_out.getvalue())
+            self.assertIn("Sports 1", text_out.getvalue())
+
+            # --limit caps the number of matching shows returned
+            limited_out = io.StringIO()
+            limited_err = io.StringIO()
+            code = main(
+                [*base_args, "--json", "links", "--type", "live", "--limit", "1"],
+                stdout=limited_out,
+                stderr=limited_err,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(len(json.loads(limited_out.getvalue())), 1)
+            self.assertIn("limiting results to first 1 of 2", limited_err.getvalue())
 
             # 2. Single item matches (e.g. series search 'expanse'), auto-selected
             stdout = io.StringIO()

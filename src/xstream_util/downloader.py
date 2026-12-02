@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import logging
 import os
 import re
 import signal
@@ -47,6 +48,25 @@ class DownloadResult:
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def format_bytes(num_bytes: int | float | None) -> str:
+    """Format byte count into human-friendly units (B, KB, MB, GB)."""
+    if num_bytes is None or num_bytes < 0:
+        return "?"
+    value = float(num_bytes)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024.0 or unit == "TB":
+            return f"{int(value)} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{value:.1f} TB"
+
+
+def format_speed(bps: float | None) -> str:
+    """Format bytes/second into human-friendly transfer speed."""
+    if bps is None or bps <= 0:
+        return "0 B/s"
+    return f"{format_bytes(bps)}/s"
 
 
 def default_filename_from_url(url: str) -> str:
@@ -214,6 +234,7 @@ def start_async_download(
         "bytes_written": 0,
         "resumed_from": existing_size,
         "total_size": None,
+        "speed_bps": 0.0,
         "resumed": existing_size > 0,
         "user_agent": user_agent,
         "timeout": timeout,
@@ -230,12 +251,15 @@ def start_async_download(
     if src_root not in existing_pp.split(os.pathsep):
         env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
 
+    stderr_target = (
+        None if os.environ.get("XSTREAM_WORKER_STDERR") == "1" else subprocess.DEVNULL
+    )
     proc = subprocess.Popen(
         [sys.executable, "-m", "xstream_util.downloader", "--worker", str(job_file)],
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=stderr_target,
         start_new_session=True,
     )
     job["pid"] = proc.pid
@@ -302,8 +326,24 @@ def cancel_download_job(state_dir: Path, token: str) -> dict[str, Any]:
     return job
 
 
+def _setup_worker_logger(state_dir: Path) -> logging.Logger:
+    worker_logger = logging.getLogger("xstream_util.downloader")
+    worker_logger.setLevel(logging.INFO)
+    if not worker_logger.handlers:
+        fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+        file_handler = logging.FileHandler(state_dir / "downloads.log", encoding="utf-8")
+        file_handler.setFormatter(fmt)
+        worker_logger.addHandler(file_handler)
+        if os.environ.get("XSTREAM_WORKER_STDERR") == "1":
+            stream_handler = logging.StreamHandler()
+            stream_handler.setFormatter(fmt)
+            worker_logger.addHandler(stream_handler)
+    return worker_logger
+
+
 def _run_worker(job_file: Path) -> int:
     job = _read_job(job_file)
+    worker_logger = _setup_worker_logger(job_file.parent)
     cancelled_flag = False
 
     def _handle_sigterm(_signum: int, _frame: Any) -> None:
@@ -327,6 +367,7 @@ def _run_worker(job_file: Path) -> int:
     # Enforce one active download at a time via a lockfile in state_dir.
     lock_file = job_file.parent / ".download.lock"
     lock_fd = lock_file.open("a+", encoding="utf-8")
+    logged_queued = False
     try:
         while True:
             if _should_cancel():
@@ -338,6 +379,13 @@ def _run_worker(job_file: Path) -> int:
                 fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
+                if not logged_queued:
+                    worker_logger.info(
+                        "Download queued: token=%s file=%s (waiting for active download)",
+                        job["token"],
+                        job["slug_filename"],
+                    )
+                    logged_queued = True
                 time.sleep(0.05)
 
         if _should_cancel():
@@ -348,8 +396,17 @@ def _run_worker(job_file: Path) -> int:
 
         job["status"] = "downloading"
         job["pid"] = os.getpid()
+        job["speed_bps"] = 0.0
         job["updated_at"] = _utc_now_iso()
         _write_job(job_file, job)
+
+        started_mono = time.monotonic()
+        next_milestone = 25
+        worker_logger.info(
+            "Download started: token=%s file=%s",
+            job["token"],
+            job["slug_filename"],
+        )
 
         def _on_progress(
             written: int,
@@ -357,12 +414,30 @@ def _run_worker(job_file: Path) -> int:
             expected_total: int | None,
             resumed: bool,
         ) -> None:
+            nonlocal next_milestone
+            elapsed = max(time.monotonic() - started_mono, 1e-6)
+            speed_bps = written / elapsed
             job["bytes_written"] = written
             job["resumed_from"] = resumed_from
             job["total_size"] = expected_total
+            job["speed_bps"] = speed_bps
             job["resumed"] = resumed
             job["updated_at"] = _utc_now_iso()
             _write_job(job_file, job)
+
+            if expected_total and expected_total > 0:
+                pct = int(((resumed_from + written) / expected_total) * 100)
+                while next_milestone <= 75 and pct >= next_milestone:
+                    worker_logger.info(
+                        "Download %d%%: token=%s file=%s (%s / %s @ %s)",
+                        next_milestone,
+                        job["token"],
+                        job["slug_filename"],
+                        format_bytes(resumed_from + written),
+                        format_bytes(expected_total),
+                        format_speed(speed_bps),
+                    )
+                    next_milestone += 25
 
         try:
             result = download_file(
@@ -373,24 +448,47 @@ def _run_worker(job_file: Path) -> int:
                 on_progress=_on_progress,
                 should_cancel=_should_cancel,
             )
+            elapsed = max(time.monotonic() - started_mono, 1e-6)
+            avg_speed = result.bytes_written / elapsed
             job["status"] = "completed"
             job["bytes_written"] = result.bytes_written
             job["resumed_from"] = result.resumed_from
             job["total_size"] = result.total_size
+            job["speed_bps"] = avg_speed
             job["resumed"] = result.resumed
             job["updated_at"] = _utc_now_iso()
             _write_job(job_file, job)
+            worker_logger.info(
+                "Download finished: token=%s file=%s total=%s avg_speed=%s",
+                job["token"],
+                job["slug_filename"],
+                format_bytes(result.total_size),
+                format_speed(avg_speed),
+            )
             return 0
         except InterruptedError:
             job["status"] = "cancelled"
+            job["speed_bps"] = 0.0
             job["updated_at"] = _utc_now_iso()
             _write_job(job_file, job)
+            worker_logger.info(
+                "Download cancelled: token=%s file=%s",
+                job["token"],
+                job["slug_filename"],
+            )
             return 0
         except Exception as exc:  # noqa: BLE001
             job["status"] = "failed"
+            job["speed_bps"] = 0.0
             job["error"] = str(exc)
             job["updated_at"] = _utc_now_iso()
             _write_job(job_file, job)
+            worker_logger.error(
+                "Download failed: token=%s file=%s error=%s",
+                job["token"],
+                job["slug_filename"],
+                exc,
+            )
             return 1
     finally:
         try:
