@@ -29,6 +29,7 @@ from .downloader import (
     resolve_download_path,
     start_async_download,
 )
+from .link_registry import register_authorized_links, resolve_authorized_link
 from .models import Category, ContentType, ShowItem, ShowMetadata, StreamLink
 from .provider import ProviderError, StreamProvider, get_provider
 
@@ -62,6 +63,7 @@ class XstreamService:
             base_cache_dir / config.profile if config.profile else base_cache_dir
         )
         self.downloads_state_dir = base_cache_dir / "downloads"
+        self.link_registry_path = base_cache_dir / "authorized_links.json"
         self.provider_name = config.provider.strip().lower()
         self.provider = provider or get_provider(
             config.provider,
@@ -263,14 +265,24 @@ class XstreamService:
             "items": len(items),
         }
 
+    def authorize_links(self, links: list[StreamLink]) -> list[str]:
+        return register_authorized_links(
+            self.link_registry_path,
+            links,
+            filename_fn=build_download_filename,
+        )
+
     def start_download(
         self,
-        stream_url: str,
+        token: str,
         output: str | None = None,
     ) -> dict[str, Any]:
+        entry = resolve_authorized_link(self.link_registry_path, token)
+        stream_url = str(entry["url"])
+        target_output = output or entry.get("slug_filename")
         dest_path = resolve_download_path(
             self.config.downloads_dir,
-            output,
+            target_output,
             fallback_url=stream_url,
         )
         job = start_async_download(
@@ -281,8 +293,9 @@ class XstreamService:
             timeout=self.config.timeout,
         )
         logger.info(
-            "[%s] start_download token=%s path=%s pid=%s",
+            "[%s] start_download link_token=%s job_token=%s path=%s pid=%s",
             self.provider_name,
+            token,
             job["token"],
             job["path"],
             job["pid"],
@@ -362,6 +375,7 @@ _LEADING_TAG_RE = re.compile(
     r"^(?:[|\[(][A-Za-z0-9+_-]{1,8}[|\])]\s*|[A-Za-z0-9+]{1,6}\s*[-:|]\s*)"
 )
 _YEAR_TAG_RE = re.compile(r"[\(\[]\s*(?:19|20)\d{2}\s*[\)\]]")
+_REGION_TAG_RE = re.compile(r"[\(\[]\s*[A-Z]{2,3}\s*[\)\]]")
 _QUALITY_TOKEN_RE = re.compile(
     r"\b(?:4k|uhd|fhd|hd|sd|2160p|1080p|720p|hdr|hevc|x264|x265)\b",
     re.IGNORECASE,
@@ -382,6 +396,7 @@ def canonical_slug(name: str) -> str:
             break
         cleaned = updated
     cleaned = _YEAR_TAG_RE.sub(" ", cleaned)
+    cleaned = _REGION_TAG_RE.sub(" ", cleaned)
     cleaned = _QUALITY_TOKEN_RE.sub(" ", cleaned)
     return _sanitize_name(cleaned)
 

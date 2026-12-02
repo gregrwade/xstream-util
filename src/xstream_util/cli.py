@@ -164,9 +164,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     download_parser = subparsers.add_parser(
         "download",
-        help="Start an asynchronous (and resumable) download into downloads_dir",
+        help="Start an asynchronous (and resumable) download by authorized link token",
     )
-    download_parser.add_argument("stream_url", help="Stream or file URL to download")
+    download_parser.add_argument("token", help="Authorized link token from 'links'")
     download_parser.add_argument(
         "-o",
         "--output",
@@ -265,13 +265,13 @@ def _format_metadata(meta: ShowMetadata, out: TextIO) -> None:
             )
 
 
-def _format_links(links: list[StreamLink], out: TextIO) -> None:
+def _format_links(links: list[StreamLink], tokens: list[str], out: TextIO) -> None:
     if not links:
         print("No stream links found.", file=out)
         return
-    for link in links:
-        slug = build_download_filename(link)
-        print(f"{link.title}\t{slug}\t{link.url}", file=out)
+    for link, token in zip(links, tokens):
+        slug_filename = build_download_filename(link)
+        print(f"{link.title}\t{slug_filename}\t{token}", file=out)
 
 
 def _resolve_id_or_stdin(value: str | None, stdin_stream: TextIO, label: str) -> str | None:
@@ -357,7 +357,7 @@ def main(
             return 0
 
         if args.command == "download":
-            job = service.start_download(args.stream_url, output=args.output)
+            job = service.start_download(args.token, output=args.output)
             if args.json:
                 _print_json(job, out)
             else:
@@ -481,6 +481,7 @@ def main(
                 ext=args.ext,
             )
             as_script = getattr(args, "format", "urls") == "script"
+            tokens = service.authorize_links(links)
             if not as_script:
                 if args.json:
                     _print_json(
@@ -488,14 +489,15 @@ def main(
                             {
                                 "slug": build_link_slug(lnk),
                                 "slug_filename": build_download_filename(lnk),
-                                **lnk.to_dict(),
+                                "token": tok,
+                                **{k: v for k, v in lnk.to_dict().items() if k != "url"},
                             }
-                            for lnk in links
+                            for lnk, tok in zip(links, tokens)
                         ],
                         out,
                     )
                 else:
-                    _format_links(links, out)
+                    _format_links(links, tokens, out)
             else:
                 if args.json:
                     _print_json(
@@ -503,9 +505,10 @@ def main(
                             {
                                 "slug": build_link_slug(lnk),
                                 "slug_filename": build_download_filename(lnk),
-                                **lnk.to_dict(),
+                                "token": tok,
+                                **{k: v for k, v in lnk.to_dict().items() if k != "url"},
                             }
-                            for lnk in links
+                            for lnk, tok in zip(links, tokens)
                         ],
                         out,
                     )

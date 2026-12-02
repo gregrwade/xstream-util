@@ -137,12 +137,10 @@ class TestConfigAndCli(unittest.TestCase):
             )
             self.assertEqual(code, 0)
             links = json.loads(stdout.getvalue())
-            self.assertEqual(
-                links[0]["url"],
-                f"{self.server.url}/movie/testuser/testpass/201.mkv",
-            )
             self.assertEqual(links[0]["slug"], "the_matrix")
             self.assertEqual(links[0]["slug_filename"], "the_matrix.mkv")
+            self.assertIn("token", links[0])
+            self.assertNotIn("url", links[0])
 
     def test_cache_default_and_override(self) -> None:
         base_args = [
@@ -218,6 +216,19 @@ class TestConfigAndCli(unittest.TestCase):
             show_name="The Matrix",
         )
         self.assertEqual(build_download_filename(vod_link), "the_matrix.mkv")
+
+        us_link = StreamLink(
+            id="3",
+            title="Thirst Trap",
+            url="http://example.com/3.mkv",
+            content_type=ContentType.VOD,
+            container_extension="mkv",
+            show_name="EN - Thirst Trap: The Fame. The Fantasy. The Fallout. (2025) (US)",
+        )
+        self.assertEqual(
+            build_download_filename(us_link),
+            "thirst_trap_the_fame_the_fantasy_the_fallout.mkv",
+        )
 
     def test_links_format_script_series_and_vod(self) -> None:
         base_args = [

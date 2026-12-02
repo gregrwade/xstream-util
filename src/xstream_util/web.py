@@ -39,7 +39,7 @@ _BASE_TEMPLATE = """<!doctype html>
 <body>
   <header>
     <strong><a href="/" style="color:inherit;text-decoration:none;">xstream-util</a></strong>
-    <span class="meta">provider: {{ provider_name }}</span>
+    <span class="meta"><a href="/downloads" style="color:#2563eb;text-decoration:none;margin-right:1rem;">Downloads</a>provider: {{ provider_name }}</span>
   </header>
   {% if breadcrumbs %}
   <nav class="breadcrumbs">
@@ -75,7 +75,7 @@ def _render_page(
 def create_app(service: XstreamService | None = None) -> Any:
     """Create and configure the Flask WSGI application."""
     try:
-        from flask import Flask, Response, jsonify, render_template_string, request
+        from flask import Flask, Response, jsonify, redirect, render_template_string, request
     except ImportError as exc:
         raise RuntimeError(
             "Flask is required for the web UI. Install with: pip install -e '.[web]'"
@@ -219,8 +219,12 @@ def create_app(service: XstreamService | None = None) -> Any:
         ct = ContentType(content_type)
         meta = svc.get_metadata(ct, item_id)
         links = svc.get_stream_links(ct, item_id)
+        tokens = svc.authorize_links(links)
         show_slug = canonical_slug(meta.name or item_id)
-        link_rows = [(link, build_download_filename(link)) for link in links]
+        link_rows = [
+            (link, build_download_filename(link), tok)
+            for link, tok in zip(links, tokens)
+        ]
         body = """
         <h1>{{ meta.name or ('Item ' + meta.id) }}</h1>
         <div class="card">
@@ -234,10 +238,16 @@ def create_app(service: XstreamService | None = None) -> Any:
         </div>
         <h2>Stream / Download Links ({{ links | length }})</h2>
         <ul class="tree">
-          {% for link, link_slug in link_rows %}
+          {% for link, link_slug, link_token in link_rows %}
           <li>
             <span>{{ link.title }} &middot; <code>{{ link_slug }}</code></span>
-            <code><a href="{{ link.url }}">{{ link.url }}</a></code>
+            <span style="display:flex;align-items:center;gap:0.5rem;">
+              <code>{{ link_token }}</code>
+              <form method="post" action="/downloads/start" style="margin:0;">
+                <input type="hidden" name="token" value="{{ link_token }}">
+                <button type="submit">Download</button>
+              </form>
+            </span>
           </li>
           {% endfor %}
         </ul>
@@ -266,14 +276,61 @@ def create_app(service: XstreamService | None = None) -> Any:
         script = render_wget_script(links, user_agent=svc.config.user_agent)
         return Response(script, mimetype="text/x-shellscript")
 
+    @app.get("/downloads")
+    def downloads_page() -> str:
+        jobs = svc.list_downloads()
+        body = """
+        <h1>Downloads</h1>
+        <p class="meta"><a class="btn" href="/downloads">Refresh</a></p>
+        <ul class="tree">
+          {% if not jobs %}
+          <li><span class="meta">No downloads yet.</span></li>
+          {% endif %}
+          {% for job in jobs %}
+          <li>
+            <span>
+              <strong>{{ job.slug_filename }}</strong>
+              <span class="meta">({{ job.status }} &middot; {{ job.bytes_written }}{% if job.total_size %}/{{ job.total_size }}{% endif %} bytes &middot; token: <code>{{ job.token }}</code>)</span>
+            </span>
+            {% if job.status in ('queued', 'downloading') %}
+            <form method="post" action="/downloads/{{ job.token }}/cancel" style="margin:0;">
+              <button type="submit">Cancel</button>
+            </form>
+            {% endif %}
+          </li>
+          {% endfor %}
+        </ul>
+        """
+        return _render_page(
+            render_template_string,
+            title="Downloads",
+            provider_name=svc.provider_name,
+            breadcrumbs=[("Home", "/"), ("Downloads", None)],
+            body_template=body,
+            jobs=jobs,
+        )
+
+    @app.post("/downloads/start")
+    def web_start_download() -> Any:
+        token = (request.form.get("token") or "").strip()
+        if not token:
+            raise ValueError("Missing required 'token'")
+        svc.start_download(token)
+        return redirect("/downloads", code=303)
+
+    @app.post("/downloads/<token>/cancel")
+    def web_cancel_download(token: str) -> Any:
+        svc.cancel_download(token)
+        return redirect("/downloads", code=303)
+
     @app.post("/api/v1/downloads")
     def api_start_download() -> tuple[Any, int]:
         payload = request.get_json(silent=True) or {}
-        stream_url = str(payload.get("url") or "").strip()
-        if not stream_url:
-            return jsonify({"error": "Missing required 'url' field"}), 400
+        token = str(payload.get("token") or "").strip()
+        if not token:
+            return jsonify({"error": "Missing required 'token' field"}), 400
         output = payload.get("output")
-        job = svc.start_download(stream_url, output=output)
+        job = svc.start_download(token, output=output)
         return jsonify(job), 202
 
     @app.get("/api/v1/downloads")

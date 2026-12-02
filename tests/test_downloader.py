@@ -17,6 +17,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from xstream_util.cli import main  # noqa: E402
 from xstream_util.downloader import download_file, resolve_download_path  # noqa: E402
+from xstream_util.link_registry import (  # noqa: E402
+    DEFAULT_LINK_TTL_SECONDS,
+    register_authorized_links,
+    resolve_authorized_link,
+)
+from xstream_util.models import ContentType, StreamLink  # noqa: E402
+from xstream_util.provider import NotFoundError  # noqa: E402
 
 
 class RangeMockHandler(BaseHTTPRequestHandler):
@@ -138,11 +145,23 @@ class TestDownloader(unittest.TestCase):
             base_args = ["--cache-dir", str(cache_dir), "--downloads-dir", str(dl_dir)]
 
             with RangeMockServer() as server:
-                # 1. Start async download (returns immediately with token)
+                reg_path = cache_dir / "authorized_links.json"
+                fast_url = f"{server.url}/series/u/p/30101.mp4"
+                slow_url = f"{server.url}/slow/30102.mp4"
+                fast_tok, slow_tok = register_authorized_links(
+                    reg_path,
+                    [
+                        StreamLink(id="30101", title="Ep 1", url=fast_url, content_type=ContentType.SERIES, container_extension="mp4", show_name="The Expanse", season_num=1, episode_num=1),
+                        StreamLink(id="30102", title="Ep 2", url=slow_url, content_type=ContentType.SERIES, container_extension="mp4", show_name="The Expanse", season_num=1, episode_num=2),
+                    ],
+                    filename_fn=lambda lnk: f"the_expanse_s01e0{lnk.episode_num}.mp4",
+                )
+
+                # 1. Start async download by token (returns immediately with job token)
                 stdout = io.StringIO()
                 stderr = io.StringIO()
                 code = main(
-                    [*base_args, "--json", "download", f"{server.url}/series/u/p/30101.mp4", "-o", "the_expanse_s01e01"],
+                    [*base_args, "--json", "download", fast_tok],
                     stdout=stdout,
                     stderr=stderr,
                 )
@@ -167,10 +186,10 @@ class TestDownloader(unittest.TestCase):
                 self.assertEqual(final_job["status"], "completed")
                 self.assertEqual((dl_dir / "the_expanse_s01e01.mp4").read_bytes(), RangeMockHandler.payload)
 
-                # 3. Start slow download and cancel by token
+                # 3. Start slow download by token and cancel by job token
                 slow_out = io.StringIO()
                 code = main(
-                    [*base_args, "--json", "download", f"{server.url}/slow/30102.mp4", "-o", "the_expanse_s01e02.mp4"],
+                    [*base_args, "--json", "download", slow_tok],
                     stdout=slow_out,
                     stderr=stderr,
                 )
@@ -198,15 +217,24 @@ class TestDownloader(unittest.TestCase):
             base_args = ["--cache-dir", str(cache_dir), "--downloads-dir", str(dl_dir)]
 
             with RangeMockServer() as server:
+                reg_path = cache_dir / "authorized_links.json"
+                tok_a, tok_b = register_authorized_links(
+                    reg_path,
+                    [
+                        StreamLink(id="a", title="A", url=f"{server.url}/slow/a.mp4", content_type=ContentType.VOD),
+                        StreamLink(id="b", title="B", url=f"{server.url}/slow/b.mp4", content_type=ContentType.VOD),
+                    ],
+                    filename_fn=lambda lnk: f"show_{lnk.id}.mp4",
+                )
                 out1 = io.StringIO()
                 out2 = io.StringIO()
                 err = io.StringIO()
                 self.assertEqual(
-                    main([*base_args, "--json", "download", f"{server.url}/slow/a.mp4", "-o", "show_a.mp4"], stdout=out1, stderr=err),
+                    main([*base_args, "--json", "download", tok_a], stdout=out1, stderr=err),
                     0,
                 )
                 self.assertEqual(
-                    main([*base_args, "--json", "download", f"{server.url}/slow/b.mp4", "-o", "show_b.mp4"], stdout=out2, stderr=err),
+                    main([*base_args, "--json", "download", tok_b], stdout=out2, stderr=err),
                     0,
                 )
                 t1 = json.loads(out1.getvalue())["token"]
@@ -223,6 +251,27 @@ class TestDownloader(unittest.TestCase):
                 # Clean up both slow jobs
                 main([*base_args, "download-cancel", t1], stdout=io.StringIO(), stderr=err)
                 main([*base_args, "download-cancel", t2], stdout=io.StringIO(), stderr=err)
+
+    def test_authorized_link_registry_rejects_unknown_and_expired(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_path = Path(tmp) / "authorized_links.json"
+            with self.assertRaises(NotFoundError):
+                resolve_authorized_link(reg_path, "deadbeef")
+
+            (tok,) = register_authorized_links(
+                reg_path,
+                [StreamLink(id="1", title="T", url="http://example.com/1.mp4", content_type=ContentType.VOD)],
+                filename_fn=lambda _: "t.mp4",
+            )
+            entry = resolve_authorized_link(reg_path, tok, ttl_seconds=DEFAULT_LINK_TTL_SECONDS)
+            self.assertEqual(entry["url"], "http://example.com/1.mp4")
+
+            # Backdate created_ts beyond 24h TTL
+            data = json.loads(reg_path.read_text(encoding="utf-8"))
+            data[tok]["created_ts"] = time.time() - (DEFAULT_LINK_TTL_SECONDS + 10)
+            reg_path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                resolve_authorized_link(reg_path, tok, ttl_seconds=DEFAULT_LINK_TTL_SECONDS)
 
 
 if __name__ == "__main__":
