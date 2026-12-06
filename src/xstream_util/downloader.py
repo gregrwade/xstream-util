@@ -218,6 +218,7 @@ def start_async_download(
     dest_path: Path,
     user_agent: str | None = None,
     timeout: int = 30,
+    metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create a download job and launch a detached background worker process."""
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -238,6 +239,7 @@ def start_async_download(
         "resumed": existing_size > 0,
         "user_agent": user_agent,
         "timeout": timeout,
+        "metadata": metadata,
         "pid": None,
         "created_at": _utc_now_iso(),
         "updated_at": _utc_now_iso(),
@@ -268,37 +270,44 @@ def start_async_download(
     return job
 
 
-def list_download_jobs(state_dir: Path) -> list[dict[str, Any]]:
-    """Return all recorded download jobs, refreshing stale worker statuses."""
-    if not state_dir.is_dir():
+def list_download_jobs(state_dir: Path, *, include_dismissed: bool = False) -> list[dict[str, Any]]:
+    """Return all recorded download jobs from active state_dir and completed media_dir."""
+    media_dir = state_dir.parent / "media"
+    search_dirs = [d for d in (state_dir, media_dir) if d.is_dir()]
+    if not search_dirs:
         return []
-    jobs: list[dict[str, Any]] = []
-    for job_file in sorted(state_dir.glob("*.json")):
-        try:
-            job = _read_job(job_file)
-        except (OSError, json.JSONDecodeError):
-            continue
-        if job.get("status") in ("queued", "downloading") and not _is_pid_alive(job.get("pid")):
-            # Re-read once in case worker just finished and wrote terminal status
+    jobs_by_token: dict[str, dict[str, Any]] = {}
+    for directory in search_dirs:
+        for job_file in sorted(directory.glob("*.json")):
             try:
                 job = _read_job(job_file)
             except (OSError, json.JSONDecodeError):
                 continue
+            if not include_dismissed and job.get("dismissed"):
+                continue
             if job.get("status") in ("queued", "downloading") and not _is_pid_alive(job.get("pid")):
-                job["status"] = "failed"
-                job["error"] = job.get("error") or "Worker process exited unexpectedly"
-                job["updated_at"] = _utc_now_iso()
-                _write_job(job_file, job)
-        jobs.append(job)
+                # Re-read once in case worker just finished and wrote terminal status
+                try:
+                    job = _read_job(job_file)
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if job.get("status") in ("queued", "downloading") and not _is_pid_alive(job.get("pid")):
+                    job["status"] = "failed"
+                    job["error"] = job.get("error") or "Worker process exited unexpectedly"
+                    job["updated_at"] = _utc_now_iso()
+                    _write_job(job_file, job)
+            token = str(job.get("token") or job_file.stem)
+            jobs_by_token[token] = job
+    status_order = {"downloading": 0, "queued": 1, "completed": 2, "failed": 3, "cancelled": 4}
+    jobs = list(jobs_by_token.values())
+    jobs.sort(key=lambda j: str(j.get("created_at") or ""), reverse=True)
+    jobs.sort(key=lambda j: status_order.get(str(j.get("status") or ""), 9))
     return jobs
 
 
 def get_download_job(state_dir: Path, token: str) -> dict[str, Any]:
     """Return a single download job by token."""
-    job_file = state_dir / f"{token}.json"
-    if not job_file.is_file():
-        raise NotFoundError(f"Download token not found: {token!r}")
-    for job in list_download_jobs(state_dir):
+    for job in list_download_jobs(state_dir, include_dismissed=True):
         if job.get("token") == token:
             return job
     raise NotFoundError(f"Download token not found: {token!r}")
@@ -324,6 +333,66 @@ def cancel_download_job(state_dir: Path, token: str) -> dict[str, Any]:
         except OSError:
             pass
     return job
+
+
+def delete_download_job(state_dir: Path, token: str) -> bool:
+    """Remove a download job JSON record from state_dir."""
+    job_file = state_dir / f"{token}.json"
+    if not job_file.is_file():
+        return False
+    job_file.unlink()
+    return True
+
+
+def dismiss_download_job(state_dir: Path, token: str) -> bool:
+    """Hide a completed download job from list_download_jobs without deleting the media file."""
+    job_file = state_dir / f"{token}.json"
+    if job_file.is_file():
+        job = _read_job(job_file)
+        if job.get("status") != "completed":
+            raise ValueError(
+                f"Only completed downloads can be dismissed (status={job.get('status')!r})"
+            )
+        job_file.unlink()
+        return True
+
+    media_dir = state_dir.parent / "media"
+    if media_dir.is_dir():
+        for media_file in sorted(media_dir.glob("*.json")):
+            try:
+                job = _read_job(media_file)
+            except (OSError, json.JSONDecodeError):
+                continue
+            if str(job.get("token") or media_file.stem) == token:
+                if job.get("status") != "completed":
+                    raise ValueError(
+                        f"Only completed downloads can be dismissed (status={job.get('status')!r})"
+                    )
+                job["dismissed"] = True
+                job["updated_at"] = _utc_now_iso()
+                _write_job(media_file, job)
+                return True
+    return False
+
+
+def resume_download_job(state_dir: Path, token: str) -> dict[str, Any]:
+    """Resume a cancelled or failed download job from its partial file."""
+    job = get_download_job(state_dir, token)
+    status = str(job.get("status") or "")
+    if status not in ("cancelled", "failed"):
+        raise ValueError(
+            f"Only cancelled or failed downloads can be resumed (status={status!r})"
+        )
+    new_job = start_async_download(
+        state_dir=state_dir,
+        url=str(job["url"]),
+        dest_path=Path(str(job["path"])),
+        user_agent=job.get("user_agent"),
+        timeout=int(job.get("timeout") or 30),
+        metadata=job.get("metadata"),
+    )
+    delete_download_job(state_dir, token)
+    return new_job
 
 
 def _setup_worker_logger(state_dir: Path) -> logging.Logger:
@@ -457,7 +526,18 @@ def _run_worker(job_file: Path) -> int:
             job["speed_bps"] = avg_speed
             job["resumed"] = result.resumed
             job["updated_at"] = _utc_now_iso()
-            _write_job(job_file, job)
+
+            media_dir = job_file.parent.parent / "media"
+            media_dir.mkdir(parents=True, exist_ok=True)
+            media_stem = Path(str(job.get("slug_filename") or job["token"])).stem
+            media_file = media_dir / f"{media_stem}.json"
+            job["media_cache_path"] = str(media_file)
+            _write_job(media_file, job)
+            try:
+                job_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
             worker_logger.info(
                 "Download finished: token=%s file=%s total=%s avg_speed=%s",
                 job["token"],

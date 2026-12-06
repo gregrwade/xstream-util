@@ -86,6 +86,11 @@ PYTHONPATH=src python3 -m xstream_util download "http://example.com/series/u/p/3
 PYTHONPATH=src python3 -m xstream_util downloads
 PYTHONPATH=src python3 -m xstream_util downloads --token <TOKEN>
 PYTHONPATH=src python3 -m xstream_util download-cancel <TOKEN>
+
+# Virtual Media Library (bookmark, list, inspect by season)
+PYTHONPATH=src python3 -m xstream_util bookmark --type series --id 44545
+PYTHONPATH=src python3 -m xstream_util library
+PYTHONPATH=src python3 -m xstream_util library-show the_expanse --season 1
 ```
 
 ## Local JSON Cache Output

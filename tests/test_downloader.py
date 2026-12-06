@@ -191,6 +191,10 @@ class TestDownloader(unittest.TestCase):
                 self.assertEqual(final_job["status"], "completed")
                 self.assertGreater(final_job["speed_bps"], 0)
                 self.assertEqual((dl_dir / "the_expanse_s01e01.mp4").read_bytes(), RangeMockHandler.payload)
+                # Job JSON moved from downloads/<token>.json to media/the_expanse_s01e01.json
+                self.assertFalse((cache_dir / "downloads" / f"{token}.json").exists())
+                media_json = cache_dir / "media" / "the_expanse_s01e01.json"
+                self.assertTrue(media_json.is_file())
                 log_text = (cache_dir / "downloads" / "downloads.log").read_text(encoding="utf-8")
                 self.assertIn("Download started:", log_text)
                 self.assertIn("Download finished:", log_text)
@@ -288,6 +292,228 @@ class TestDownloader(unittest.TestCase):
         self.assertEqual(format_bytes(2 * 1024 * 1024), "2.0 MB")
         self.assertEqual(format_speed(0), "0 B/s")
         self.assertEqual(format_speed(1536), "1.5 KB/s")
+
+    def test_start_download_fetches_and_embeds_metadata(self) -> None:
+        from xstream_util.config import ConnectionConfig
+        from xstream_util.models import ShowMetadata
+        from xstream_util.provider import StreamProvider
+        from xstream_util.service import XstreamService
+
+        class MetaProvider(StreamProvider):
+            def authenticate(self) -> dict:
+                return {}
+
+            def get_categories(self, content_type):
+                return []
+
+            def list_shows(self, content_type, category_id=None, search=None):
+                return []
+
+            def get_metadata(self, content_type, item_id):
+                return ShowMetadata(
+                    id=item_id,
+                    name="The Matrix",
+                    content_type=content_type,
+                    plot="Welcome to the real world.",
+                    genre="Sci-Fi",
+                    rating="8.7",
+                    container_extension="mkv",
+                )
+
+            def get_stream_links(self, content_type, item_id, season=None, episode=None, ext=None):
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            dl_dir = Path(tmp) / "downloads"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            with RangeMockServer() as server:
+                svc = XstreamService(
+                    config=ConnectionConfig(provider="xtream", downloads_dir=str(dl_dir)),
+                    cache_dir=cache_dir,
+                    provider=MetaProvider(),
+                )
+                (tok,) = svc.authorize_links(
+                    [
+                        StreamLink(
+                            id="201",
+                            title="The Matrix",
+                            url=f"{server.url}/movie/u/p/201.mkv",
+                            content_type=ContentType.VOD,
+                            container_extension="mkv",
+                            show_name="The Matrix",
+                        )
+                    ],
+                    item_id="201",
+                )
+                job = svc.start_download(tok)
+                self.assertIsNotNone(job["metadata"])
+                self.assertEqual(job["metadata"]["name"], "The Matrix")
+                self.assertEqual(job["metadata"]["plot"], "Welcome to the real world.")
+
+                for _ in range(40):
+                    polled = svc.get_download(job["token"])
+                    if polled["status"] == "completed":
+                        break
+                    time.sleep(0.05)
+
+                media_file = cache_dir / "media" / "the_matrix.json"
+                self.assertTrue(media_file.is_file())
+                saved = json.loads(media_file.read_text(encoding="utf-8"))
+                self.assertEqual(saved["metadata"]["genre"], "Sci-Fi")
+
+    def test_resume_and_delete_cancelled_download(self) -> None:
+        from xstream_util.config import ConnectionConfig
+        from xstream_util.service import XstreamService
+
+        class DummyProvider:
+            def get_metadata(self, content_type, item_id):
+                raise NotFoundError("not found")
+
+            def get_stream_links(self, content_type, item_id, season=None, episode=None, ext=None):
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            dl_dir = Path(tmp) / "downloads"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            with RangeMockServer() as server:
+                svc = XstreamService(
+                    config=ConnectionConfig(provider="xtream", downloads_dir=str(dl_dir)),
+                    cache_dir=cache_dir,
+                    provider=DummyProvider(),
+                )
+                (tok1, tok2) = svc.authorize_links(
+                    [
+                        StreamLink(
+                            id="301",
+                            title="Resume Show",
+                            url=f"{server.url}/slow/resume_show.mkv",
+                            content_type=ContentType.VOD,
+                            container_extension="mkv",
+                            show_name="Resume Show",
+                        ),
+                        StreamLink(
+                            id="302",
+                            title="Delete Show",
+                            url=f"{server.url}/slow/delete_show.mkv",
+                            content_type=ContentType.VOD,
+                            container_extension="mkv",
+                            show_name="Delete Show",
+                        ),
+                    ],
+                    item_id="301",
+                )
+
+                # 1. Start, cancel, and resume first download.
+                job1 = svc.start_download(tok1)
+                time.sleep(0.2)
+                svc.cancel_download(job1["token"])
+                for _ in range(40):
+                    polled = svc.get_download(job1["token"])
+                    if polled["status"] == "cancelled":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(svc.get_download(job1["token"])["status"], "cancelled")
+
+                resumed = svc.resume_download(job1["token"])
+                self.assertNotEqual(resumed["token"], job1["token"])
+                self.assertFalse((cache_dir / "downloads" / f"{job1['token']}.json").exists())
+
+                for _ in range(80):
+                    polled = svc.get_download(resumed["token"])
+                    if polled["status"] == "completed":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(svc.get_download(resumed["token"])["status"], "completed")
+                self.assertEqual(Path(resumed["path"]).read_bytes(), RangeMockHandler.payload)
+
+                # 2. Start, cancel, and delete second download + partial file.
+                job2 = svc.start_download(tok2)
+                time.sleep(0.2)
+                svc.cancel_download(job2["token"])
+                for _ in range(40):
+                    polled = svc.get_download(job2["token"])
+                    if polled["status"] == "cancelled":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(svc.get_download(job2["token"])["status"], "cancelled")
+                self.assertTrue((cache_dir / "downloads" / f"{job2['token']}.json").exists())
+
+                deleted = svc.delete_download_and_file(job2["token"])
+                self.assertTrue(deleted)
+                self.assertFalse((cache_dir / "downloads" / f"{job2['token']}.json").exists())
+                self.assertFalse(Path(job2["path"]).exists())
+
+    def test_dismiss_and_delete_completed_download(self) -> None:
+        from xstream_util.config import ConnectionConfig
+        from xstream_util.service import XstreamService
+
+        class DummyProvider:
+            def get_metadata(self, content_type, item_id):
+                raise NotFoundError("not found")
+
+            def get_stream_links(self, content_type, item_id, season=None, episode=None, ext=None):
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_dir = Path(tmp) / "cache"
+            dl_dir = Path(tmp) / "downloads"
+            dl_dir.mkdir(parents=True, exist_ok=True)
+            with RangeMockServer() as server:
+                svc = XstreamService(
+                    config=ConnectionConfig(provider="xtream", downloads_dir=str(dl_dir)),
+                    cache_dir=cache_dir,
+                    provider=DummyProvider(),
+                )
+                (tok1, tok2) = svc.authorize_links(
+                    [
+                        StreamLink(
+                            id="401",
+                            title="Dismiss Movie",
+                            url=f"{server.url}/movie/401.mkv",
+                            content_type=ContentType.VOD,
+                            container_extension="mkv",
+                            show_name="Dismiss Movie",
+                        ),
+                        StreamLink(
+                            id="402",
+                            title="Delete Movie",
+                            url=f"{server.url}/movie/402.mkv",
+                            content_type=ContentType.VOD,
+                            container_extension="mkv",
+                            show_name="Delete Movie",
+                        ),
+                    ],
+                    item_id="401",
+                )
+
+                job1 = svc.start_download(tok1)
+                for _ in range(40):
+                    if svc.get_download(job1["token"])["status"] == "completed":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(svc.get_download(job1["token"])["status"], "completed")
+
+                # Dismiss removes from list_downloads() but keeps video file & media metadata.
+                self.assertTrue(svc.dismiss_download(job1["token"]))
+                self.assertEqual([j["token"] for j in svc.list_downloads()], [])
+                self.assertTrue(Path(job1["path"]).is_file())
+                self.assertTrue((cache_dir / "media" / "dismiss_movie.json").is_file())
+
+                # delete_download_and_file removes from list_downloads() AND deletes video & media metadata.
+                job2 = svc.start_download(tok2)
+                for _ in range(40):
+                    if svc.get_download(job2["token"])["status"] == "completed":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(svc.get_download(job2["token"])["status"], "completed")
+
+                self.assertTrue(svc.delete_download_and_file(job2["token"]))
+                self.assertEqual([j["token"] for j in svc.list_downloads()], [])
+                self.assertFalse(Path(job2["path"]).exists())
+                self.assertFalse((cache_dir / "media" / "delete_movie.json").exists())
+
 
 
 if __name__ == "__main__":

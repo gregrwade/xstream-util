@@ -196,6 +196,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     cancel_parser.add_argument("token", help="Download token to cancel")
 
+    subparsers.add_parser("library", help="List bookmarked shows and movies in the Media Library")
+
+    bookmark_parser = subparsers.add_parser(
+        "bookmark",
+        help="Bookmark a VOD movie or series into the Media Library",
+    )
+    bookmark_parser.add_argument(
+        "--type",
+        required=True,
+        choices=[ContentType.VOD.value, ContentType.SERIES.value],
+        help="Content type",
+    )
+    bookmark_parser.add_argument("--id", required=True, help="Show/movie ID")
+
+    lib_show_parser = subparsers.add_parser(
+        "library-show",
+        help="Inspect a bookmarked library item by slug (grouped by season for series)",
+    )
+    lib_show_parser.add_argument("slug", help="Canonical slug (e.g. the_expanse)")
+    lib_show_parser.add_argument("--season", type=int, help="Season number (series only)")
+
     return parser
 
 
@@ -423,6 +444,60 @@ def main(
                 )
             return 0
 
+        if args.command == "library":
+            entries = service.list_library()
+            if args.json:
+                _print_json(entries, out)
+            elif not entries:
+                print("Media Library is empty.", file=out)
+            else:
+                for entry in entries:
+                    print(
+                        f"{entry['slug']}\t{entry['content_type']}\t{entry['name']}\t"
+                        f"(downloaded: {entry.get('local_count', 0)})",
+                        file=out,
+                    )
+            return 0
+
+        if args.command == "bookmark":
+            entry = service.bookmark_item(ContentType(args.type), args.id)
+            if args.json:
+                _print_json(entry, out)
+            else:
+                print(f"Bookmarked {entry['name']} as {entry['slug']}", file=out)
+            return 0
+
+        if args.command == "library-show":
+            from .library import get_bookmark
+
+            bm = get_bookmark(service.library_dir, args.slug)
+            if bm.get("content_type") == ContentType.VOD.value:
+                data = service.get_library_vod(args.slug)
+                if args.json:
+                    _print_json(data, out)
+                else:
+                    status = "DOWNLOADED" if data["downloaded"] else "MISSING"
+                    print(f"{bm['name']} ({args.slug}) [{status}]", file=out)
+                    for src in data["sources"]:
+                        print(f"  [{src['service']}] {src['slug_filename']}\t{src['token']}", file=out)
+            else:
+                data = service.get_library_series(args.slug, season=args.season)
+                if args.json:
+                    _print_json(data, out)
+                else:
+                    seasons_str = ", ".join(str(s) for s in data["seasons"]) or "none"
+                    print(f"{bm['name']} ({args.slug}) | Seasons: {seasons_str}", file=out)
+                    print(f"Season {data['selected_season']}:", file=out)
+                    for ep in data["episodes"]:
+                        mark = "[LOCAL]" if ep["downloaded"] else "[     ]"
+                        toks = ", ".join(s["token"] for s in ep["sources"]) or "-"
+                        print(
+                            f"  {mark} S{ep['season_num']:02d}E{ep['episode_num']:02d} "
+                            f"{ep['title']}\t{ep['episode_slug']}\t{toks}",
+                            file=out,
+                        )
+            return 0
+
         content_type = ContentType(args.type)
 
         if args.command == "categories":
@@ -513,7 +588,7 @@ def main(
                             )
                         except ProviderError:
                             item_links = []
-                        item_tokens = service.authorize_links(item_links)
+                        item_tokens = service.authorize_links(item_links, item_id=item.id)
                         all_links.extend(item_links)
                         grouped.append(
                             {
@@ -554,7 +629,7 @@ def main(
                 episode=args.episode,
                 ext=args.ext,
             )
-            tokens = service.authorize_links(links)
+            tokens = service.authorize_links(links, item_id=raw_id)
             if args.json:
                 _print_json(_serialize_links(links, tokens), out)
             elif as_script:

@@ -42,6 +42,7 @@ def register_authorized_links(
     registry_path: Path,
     links: list[StreamLink],
     filename_fn: Callable[[StreamLink], str],
+    item_id: str | None = None,
 ) -> list[str]:
     """Store authorized download URLs keyed by their hash token and return tokens."""
     registry = _read_registry(registry_path)
@@ -55,6 +56,10 @@ def register_authorized_links(
             "token": token,
             "url": link.url,
             "slug_filename": filename_fn(link),
+            "content_type": link.content_type.value,
+            "item_id": item_id or link.id,
+            "season_num": link.season_num,
+            "episode_num": link.episode_num,
             "created_at": now_iso,
             "created_ts": now_ts,
         }
